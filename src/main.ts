@@ -5,7 +5,6 @@ const canvas = document.getElementById('c') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
 // Nearest-neighbor sampling — keep pixel art crisp under rotation/scaling.
 ctx.imageSmoothingEnabled = false;
-const hud = document.getElementById('hud')!;
 
 let W = 0, H = 0;
 const resize = (): void => {
@@ -119,6 +118,7 @@ interface Ball { x: number; y: number; vx: number; vy: number; r: number; ground
 const ball: Ball = { x: 40, y: 0, vx: 340, vy: 0, r: 12, grounded: false };
 
 let bestSpeed = 0, maxDist = 0, stallT = 0, gameOver = false, won = false;
+let paused = false;
 let dieReason: 'stall' | 'spiked' | null = null;
 let splatterPos: { x: number; y: number } | null = null;
 // prevX is the ball's x at the previous fixed step — used to detect the
@@ -135,6 +135,7 @@ const reset = (): void => {
   ball.grounded = false;
   bestSpeed = 0; maxDist = 0; stallT = 0;
   gameOver = false; won = false;
+  paused = false;
   dieReason = null;
   splatterPos = null;
   prevX = ball.x;
@@ -166,10 +167,16 @@ const isUiTarget = (t: EventTarget | null): boolean =>
 const ensureAudio = (): void => { initAudio(); };
 
 addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.code === 'Escape') {
+    e.preventDefault();
+    if (!gameOver && !won) paused = !paused;
+    return;
+  }
   if (e.code === 'Space') {
     e.preventDefault();
     ensureAudio();
     if (gameOver || won) { advanceOrReset(); return; }
+    if (paused) return;
     setDive(true);
   }
   if (e.code === 'KeyR') reset();
@@ -262,7 +269,7 @@ let lastBikerAnimT = performance.now();
 const ANIM_MIN_SPEED = 5;
 
 function step(dt: number): void {
-  if (gameOver || won) return;
+  if (gameOver || won || paused) return;
   const gAir    = diving ? G_AIR_DIVE    : G_AIR_FLOAT;
   const gGround = diving ? G_GROUND_DIVE : G_GROUND;
 
@@ -624,7 +631,7 @@ function draw(): void {
   const nowMs = performance.now();
   const dtMs = nowMs - lastBikerAnimT;
   lastBikerAnimT = nowMs;
-  if (spd > ANIM_MIN_SPEED && !won) bikerAnimMs += dtMs;
+  if (spd > ANIM_MIN_SPEED && !won && !paused) bikerAnimMs += dtMs;
   const frame = Math.floor(bikerAnimMs / BIKER_FRAME_MS) % BIKER_FRAMES;
 
   // Biker — hidden on win (entered the barn) or splatter (no more rider).
@@ -665,12 +672,6 @@ function draw(): void {
       ctx.beginPath(); ctx.arc(sx + dx * zoom, sy + dy * zoom, 3 * zoom, 0, Math.PI * 2); ctx.fill();
     }
   }
-
-  const remaining = Math.max(0, LEVELS[currentLevel].endX - ball.x);
-  hud.textContent =
-    `L${currentLevel + 1}  speed ${spd.toFixed(0)}   best ${bestSpeed.toFixed(0)}   ` +
-    `dist ${(maxDist / 10).toFixed(0)}m   home in ${(remaining / 10).toFixed(0)}m   ` +
-    `${ball.grounded ? 'ROLL' : 'FLY'}${diving ? ' ▼' : ''}`;
 
   if (gameOver) {
     const spiked = dieReason === 'spiked';
@@ -718,32 +719,75 @@ function draw(): void {
     ctx.textAlign = 'start';
     ctx.textBaseline = 'alphabetic';
   }
+
+  if (paused) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 56px ui-monospace, Menlo, monospace';
+    ctx.fillText('PAUSED', W / 2, H / 2 - 80);
+    ctx.fillStyle = '#ddd';
+    ctx.font = '14px ui-monospace, Menlo, monospace';
+    ctx.fillText('SPACE / click / tap — dive the downhills to gain speed', W / 2, H / 2 - 10);
+    ctx.fillText('R — restart       ESC — resume', W / 2, H / 2 + 16);
+    ctx.fillStyle = '#ffd23f';
+    ctx.fillText('Will you reach the safety quick enough or die a bloody mess?', W / 2, H / 2 + 60);
+    ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
+  }
 }
 
-// --- Level picker ------------------------------------------------------------
+// --- Mute toggle (standalone icon, top-right) --------------------------------
+{
+  const muteBtn = document.createElement('button');
+  muteBtn.style.cssText =
+    'position:fixed;top:8px;right:12px;padding:0;margin:0;' +
+    'background:transparent;border:none;cursor:pointer;' +
+    'font:inherit;font-size:22px;line-height:1;' +
+    'text-shadow:0 1px 2px #000;';
+  muteBtn.setAttribute('aria-label', 'mute');
+  document.body.appendChild(muteBtn);
+
+  let muted = localStorage.getItem('pumptrack-muted') === '1';
+  setMuted(muted);
+  const paintMute = (): void => { muteBtn.textContent = muted ? '🔇' : '🔊'; };
+  paintMute();
+  muteBtn.addEventListener('click', () => {
+    ensureAudio();
+    muted = !muted;
+    setMuted(muted);
+    try { localStorage.setItem('pumptrack-muted', muted ? '1' : '0'); } catch { /* ignore */ }
+    paintMute();
+    muteBtn.blur();
+  });
+}
+
+// --- Level picker (transparent floating text, below the mute icon) ----------
 {
   const picker = document.createElement('div');
   picker.style.cssText =
-    'position:fixed;top:8px;right:12px;font-size:12px;' +
-    'background:rgba(0,0,0,0.5);padding:6px 8px;border-radius:4px;color:#eee;' +
-    'font-family:ui-monospace,Menlo,monospace;';
+    'position:fixed;top:44px;right:12px;font-size:12px;color:#eee;' +
+    'font-family:ui-monospace,Menlo,monospace;text-align:right;' +
+    'text-shadow:0 1px 2px #000;';
   const btnStyle =
-    'display:block;width:160px;margin:2px 0;padding:4px 8px;' +
-    'background:#222;color:#eee;border:1px solid #444;cursor:pointer;' +
-    'font:inherit;text-align:left';
+    'display:block;margin:0 0 0 auto;padding:2px 0;' +
+    'background:transparent;color:#eee;border:none;cursor:pointer;' +
+    'font:inherit;text-align:right;text-shadow:0 1px 2px #000;';
   picker.innerHTML =
-    `<button data-mute style="${btnStyle};margin-bottom:6px"></button>` +
-    '<div style="opacity:0.6;margin-bottom:4px">LEVEL</div>' +
+    '<div style="opacity:0.5;margin-bottom:2px">LEVEL</div>' +
     LEVELS.map((l, i) =>
       `<button data-level="${i}" style="${btnStyle}">${i + 1}. ${l.name}</button>`
     ).join('');
   document.body.appendChild(picker);
 
-  // Level picker — only matches buttons with data-level, leaves the mute btn alone.
   const levelButtons = picker.querySelectorAll<HTMLButtonElement>('button[data-level]');
   const paint = (): void => {
     levelButtons.forEach(b => {
-      b.style.background = Number(b.dataset.level) === currentLevel ? '#555' : '#222';
+      const active = Number(b.dataset.level) === currentLevel;
+      b.style.opacity = active ? '1' : '0.5';
+      b.style.fontWeight = active ? 'bold' : 'normal';
     });
   };
   picker.addEventListener('click', (e: MouseEvent) => {
@@ -756,22 +800,6 @@ function draw(): void {
   });
   repaintPicker = paint;
   paint();
-
-  // Mute toggle — persisted across reloads. Clicking is itself a gesture, so
-  // we ensureAudio() too in case the user mutes before any other input.
-  const muteBtn = picker.querySelector<HTMLButtonElement>('button[data-mute]')!;
-  let muted = localStorage.getItem('pumptrack-muted') === '1';
-  setMuted(muted);
-  const paintMute = (): void => { muteBtn.textContent = muted ? 'sound: off' : 'sound: on'; };
-  paintMute();
-  muteBtn.addEventListener('click', () => {
-    ensureAudio();
-    muted = !muted;
-    setMuted(muted);
-    try { localStorage.setItem('pumptrack-muted', muted ? '1' : '0'); } catch { /* ignore */ }
-    paintMute();
-    muteBtn.blur();
-  });
 }
 
 // --- Main loop ---------------------------------------------------------------
