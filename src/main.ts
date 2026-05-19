@@ -1,5 +1,5 @@
 // pumptrack — a tiny-wings-style prototype. Canvas 2D, no deps.
-import { initAudio, updateAudio, playYay } from './audio';
+import { initAudio, updateAudio, playYay, setMuted } from './audio';
 
 const canvas = document.getElementById('c') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
@@ -19,43 +19,111 @@ addEventListener('resize', resize);
 // --- Levels ------------------------------------------------------------------
 // A level's terrain is a sum of sines. Each component: [amplitude, freq, phase].
 // Launch threshold at a crest: s² > gAir / (A·f²).
+// `endX` is the farmhouse — reach it to win the level. Terrain flattens to
+// FLAT_TARGET_Y in a smooth plateau around endX so the house sits on level
+// ground rather than perched on whatever hill the sines happen to produce.
 type Sine = readonly [amplitude: number, frequency: number, phase: number];
-interface Level { readonly name: string; readonly terrain: readonly Sine[]; }
+interface Level { readonly name: string; readonly terrain: readonly Sine[]; readonly endX: number; }
 
 const LEVELS: readonly Level[] = [
-  { name: 'Pump basics',  terrain: [[95, 0.0060, 1.70]] },
+  { name: 'Pump basics',  terrain: [[95, 0.0060, 1.70]],                         endX: 20500 },
   // Two incommensurate frequencies — crests vary in height and steepness
   // because the sines drift in and out of phase along x.
-  { name: 'Varied waves', terrain: [[95, 0.0060, 1.70], [28, 0.0105, 1.90]] },
+  { name: 'Varied waves', terrain: [[95, 0.0060, 1.70], [28, 0.0105, 1.90]],     endX: 34000 },
 ];
 let currentLevel = 0;
 const BASELINE = 260;
 
+// Plateau around endX. Wide enough to cover the whole barn+silo footprint;
+// blend zone smooths the sine→flat transition so there's no kink under the bike.
+const FLAT_HALF_WIDTH = 430;
+const FLAT_BLEND = 180;
+const FLAT_TARGET_Y = BASELINE;
+
+// Returns the plateau blend weight w(x) (1 inside plateau, 0 outside) plus
+// its first/second derivatives. Slope and curvature both depend on these —
+// without them, the physics would ride a different ground than what's drawn.
+function flatBlend(x: number): { w: number; wp: number; wpp: number } {
+  const dx = x - LEVELS[currentLevel].endX;
+  const adx = Math.abs(dx);
+  if (adx <= FLAT_HALF_WIDTH)              return { w: 1, wp: 0, wpp: 0 };
+  if (adx >= FLAT_HALF_WIDTH + FLAT_BLEND) return { w: 0, wp: 0, wpp: 0 };
+  const sg = dx < 0 ? -1 : 1;
+  const t   = (adx - FLAT_HALF_WIDTH) / FLAT_BLEND;  // 0 inner, 1 outer
+  const tp  = sg / FLAT_BLEND;                       // dt/dx (locally constant)
+  const ss   = t * t * (3 - 2 * t);                  // smoothstep(t)
+  const ssp  = 6 * t * (1 - t);                      // ds/dt
+  const sspp = 6 - 12 * t;                           // d²s/dt²
+  // w(x) = 1 − smoothstep(t(x))
+  return { w: 1 - ss, wp: -ssp * tp, wpp: -sspp * tp * tp };
+}
+
 const terrainY = (x: number): number => {
-  let y = BASELINE;
-  for (const [A, f, p] of LEVELS[currentLevel].terrain) y += A * Math.sin(f * x + p);
-  return y;
+  let s = BASELINE;
+  for (const [A, f, p] of LEVELS[currentLevel].terrain) s += A * Math.sin(f * x + p);
+  const { w } = flatBlend(x);
+  return s * (1 - w) + FLAT_TARGET_Y * w;
 };
+// y = s·(1−w) + T·w   ⇒   y' = s'·(1−w) + (T − s)·w'
 const terrainSlope = (x: number): number => {
-  let s = 0;
-  for (const [A, f, p] of LEVELS[currentLevel].terrain) s += A * f * Math.cos(f * x + p);
-  return s;
+  let s = BASELINE, sp = 0;
+  for (const [A, f, p] of LEVELS[currentLevel].terrain) {
+    s += A * Math.sin(f * x + p);
+    sp += A * f * Math.cos(f * x + p);
+  }
+  const { w, wp } = flatBlend(x);
+  return sp * (1 - w) + (FLAT_TARGET_Y - s) * wp;
 };
+// y'' = s''·(1−w) − 2·s'·w' + (T − s)·w''
 const terrainYpp = (x: number): number => {
-  let s = 0;
-  for (const [A, f, p] of LEVELS[currentLevel].terrain) s -= A * f * f * Math.sin(f * x + p);
-  return s;
+  let s = BASELINE, sp = 0, spp = 0;
+  for (const [A, f, p] of LEVELS[currentLevel].terrain) {
+    s += A * Math.sin(f * x + p);
+    sp += A * f * Math.cos(f * x + p);
+    spp -= A * f * f * Math.sin(f * x + p);
+  }
+  const { w, wp, wpp } = flatBlend(x);
+  return spp * (1 - w) - 2 * sp * wp + (FLAT_TARGET_Y - s) * wpp;
 };
 const terrainCurvature = (x: number): number => {
   const yp = terrainSlope(x), ypp = terrainYpp(x);
   return ypp / Math.pow(1 + yp * yp, 1.5);
 };
 
+// --- Farmhouse + spike ceiling -----------------------------------------------
+// Barn dimensions live at module scope because the spike collision logic
+// needs them. If you re-tune any of these, both render and physics update.
+const BARN_BODY_W = 540;
+const BARN_BODY_H = 280;
+const BARN_ROOF_H = 180;
+const BARN_ROOF_OH = 22;
+const BARN_DOOR_W = 88;
+const BARN_DOOR_H = 144;
+const BARN_TOTAL_H = BARN_BODY_H + BARN_ROOF_H;  // roof apex above plateau ground
+
+// Wall of spikes — stands WALL_OFFSET past the farmhouse with spikes on its
+// left face, pointing back at the rider. You must "fly down into the house
+// directly": cross endX with ball.y at or below the roof apex. Sail over the
+// barn at altitude and you'll fly straight into the wall and splatter.
+const WALL_OFFSET = 1800;           // wall is this many units past endX
+const WALL_W = 56;                  // visual thickness of the wall
+const WALL_HEIGHT = 6000;           // taller than anything the bike can reach
+const WALL_SPIKE_COUNT = 120;       // spikes distributed along the wall
+const WALL_SPIKE_LEN = 42;          // how far each spike protrudes leftward
+
+// Max ball.y at which entering the barn counts as a win.
+const WIN_MAX_Y_OFFSET = BARN_TOTAL_H;
+
 // --- Ball --------------------------------------------------------------------
 interface Ball { x: number; y: number; vx: number; vy: number; r: number; grounded: boolean; }
 const ball: Ball = { x: 40, y: 0, vx: 340, vy: 0, r: 12, grounded: false };
 
-let bestSpeed = 0, maxDist = 0, stallT = 0, gameOver = false;
+let bestSpeed = 0, maxDist = 0, stallT = 0, gameOver = false, won = false;
+let dieReason: 'stall' | 'spiked' | null = null;
+let splatterPos: { x: number; y: number } | null = null;
+// prevX is the ball's x at the previous fixed step — used to detect the
+// instant of crossing endX so a high-altitude overshoot can't get retried.
+let prevX = 40;
 // Track continuous airborne time so we only "yay" real jumps, not hop-skips.
 let airborneT = 0;
 let yayPlayed = false;
@@ -66,11 +134,27 @@ const reset = (): void => {
   ball.y = terrainY(ball.x) + 60;
   ball.grounded = false;
   bestSpeed = 0; maxDist = 0; stallT = 0;
-  gameOver = false;
+  gameOver = false; won = false;
+  dieReason = null;
+  splatterPos = null;
+  prevX = ball.x;
   airborneT = 0;
   yayPlayed = false;
 };
 reset();
+
+// Picker UI repaint hook — assigned by the level-picker IIFE below. Used by
+// input handlers when they switch level (e.g. SPACE after winning).
+let repaintPicker: () => void = () => {};
+// After a win or game-over, SPACE/click/tap either advances to the next level
+// (if there is one) and resets, or just resets the current level.
+const advanceOrReset = (): void => {
+  if (won && currentLevel < LEVELS.length - 1) {
+    currentLevel++;
+    repaintPicker();
+  }
+  reset();
+};
 
 // --- Input -------------------------------------------------------------------
 let diving = false;
@@ -85,7 +169,7 @@ addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.code === 'Space') {
     e.preventDefault();
     ensureAudio();
-    if (gameOver) { reset(); return; }
+    if (gameOver || won) { advanceOrReset(); return; }
     setDive(true);
   }
   if (e.code === 'KeyR') reset();
@@ -96,7 +180,7 @@ addEventListener('keyup', (e: KeyboardEvent) => {
 addEventListener('mousedown', (e: MouseEvent) => {
   if (isUiTarget(e.target)) return;
   ensureAudio();
-  if (gameOver) { reset(); return; }
+  if (gameOver || won) { advanceOrReset(); return; }
   setDive(true);
 });
 addEventListener('mouseup', () => setDive(false));
@@ -104,7 +188,7 @@ addEventListener('touchstart', (e: TouchEvent) => {
   if (isUiTarget(e.target)) return;
   e.preventDefault();
   ensureAudio();
-  if (gameOver) { reset(); return; }
+  if (gameOver || won) { advanceOrReset(); return; }
   setDive(true);
 }, { passive: false });
 addEventListener('touchend', (e: TouchEvent) => {
@@ -178,7 +262,7 @@ let lastBikerAnimT = performance.now();
 const ANIM_MIN_SPEED = 5;
 
 function step(dt: number): void {
-  if (gameOver) return;
+  if (gameOver || won) return;
   const gAir    = diving ? G_AIR_DIVE    : G_AIR_FLOAT;
   const gGround = diving ? G_GROUND_DIVE : G_GROUND;
 
@@ -235,8 +319,32 @@ function step(dt: number): void {
   if (spd > bestSpeed) bestSpeed = spd;
   if (ball.x > maxDist) maxDist = ball.x;
 
+  const ex = LEVELS[currentLevel].endX;
+  const winMaxY = FLAT_TARGET_Y + WIN_MAX_Y_OFFSET;
+  const wallX = ex + WALL_OFFSET;
+
+  // Win check: fires the instant ball.x crosses endX, and only if the rider
+  // is at or below the roof apex. Cross too high and you sail right over —
+  // no second chances, the wall past the house will catch you.
+  if (prevX < ex && ball.x >= ex && ball.y <= winMaxY) {
+    won = true;
+    prevX = ball.x;
+    return;
+  }
+
+  // Wall of spikes past the house — terminal. Splatter lands at the wall.
+  if (ball.x >= wallX) {
+    gameOver = true;
+    dieReason = 'spiked';
+    splatterPos = { x: wallX, y: ball.y };
+    prevX = ball.x;
+    return;
+  }
+
   if (spd < STALL_SPD) stallT += dt; else stallT = 0;
-  if (stallT > STALL_TIME) gameOver = true;
+  if (stallT > STALL_TIME) { gameOver = true; dieReason = 'stall'; }
+
+  prevX = ball.x;
 
   // Real-jump detection: only fire yay after YAY_MIN_AIR of continuous airtime,
   // and only once per jump. Tiny hop-skips never cross the threshold.
@@ -334,6 +442,174 @@ function draw(): void {
   }
   ctx.stroke();
 
+  // Farmhouse + cattle — anchored at the level's endX (door is at endX so the
+  // bike arrives at the door, not at the wall). Drawn before the biker so the
+  // biker passes in front on arrival. All dims in world units × zoom.
+  // Sized ~5× biker height so it reads as a real building from a distance.
+  {
+    const fx = LEVELS[currentLevel].endX;
+    const fy = terrainY(fx);
+    const z = zoom;
+    // Windows + door are dim until the rider arrives; on win the lights snap on.
+    const lightColor = won ? '#ffd23f' : '#3a2a4a';
+
+    // --- Barn body (red planks) ---
+    // Aliased to the module-level BARN_* constants so the spike-collision
+    // physics and the renderer can't drift out of sync.
+    const BODY_W = BARN_BODY_W, BODY_H = BARN_BODY_H, ROOF_H = BARN_ROOF_H, ROOF_OH = BARN_ROOF_OH;
+    ctx.fillStyle = '#a83a3a';
+    ctx.fillRect(toSX(fx - BODY_W / 2), toSY(fy + BODY_H), BODY_W * z, BODY_H * z);
+    // Vertical plank shadow lines
+    ctx.fillStyle = '#7a2828';
+    for (let px = -BODY_W / 2 + 32; px < BODY_W / 2 - 24; px += 56) {
+      ctx.fillRect(toSX(fx + px), toSY(fy + BODY_H - 6), 2 * z, (BODY_H - 12) * z);
+    }
+    // Steep gable roof with slight overhang
+    ctx.fillStyle = '#1f1330';
+    ctx.beginPath();
+    ctx.moveTo(toSX(fx - BODY_W / 2 - ROOF_OH), toSY(fy + BODY_H));
+    ctx.lineTo(toSX(fx + BODY_W / 2 + ROOF_OH), toSY(fy + BODY_H));
+    ctx.lineTo(toSX(fx),                        toSY(fy + BODY_H + ROOF_H));
+    ctx.closePath();
+    ctx.fill();
+    // Loft window (triangle in the gable) — dim until win, yellow on win
+    ctx.fillStyle = lightColor;
+    ctx.beginPath();
+    ctx.moveTo(toSX(fx - 28), toSY(fy + BODY_H + ROOF_H * 0.35));
+    ctx.lineTo(toSX(fx + 28), toSY(fy + BODY_H + ROOF_H * 0.35));
+    ctx.lineTo(toSX(fx),      toSY(fy + BODY_H + ROOF_H * 0.78));
+    ctx.closePath();
+    ctx.fill();
+    // Side windows with cross-frame
+    const drawWindow = (cx: number, baseY: number, w: number, h: number): void => {
+      ctx.fillStyle = lightColor;
+      ctx.fillRect(toSX(cx - w / 2), toSY(baseY + h), w * z, h * z);
+      ctx.fillStyle = '#1f1330';
+      ctx.fillRect(toSX(cx - 1),         toSY(baseY + h),       2 * z, h * z);
+      ctx.fillRect(toSX(cx - w / 2),     toSY(baseY + h / 2),   w * z, 2 * z);
+    };
+    drawWindow(fx - 170, fy + 150, 48, 56);
+    drawWindow(fx + 170, fy + 150, 48, 56);
+    // Door with frame + cross — door is centered at endX (the finish line)
+    const DOOR_W = BARN_DOOR_W, DOOR_H = BARN_DOOR_H;
+    ctx.fillStyle = '#1f1330';
+    ctx.fillRect(toSX(fx - DOOR_W / 2 - 4), toSY(fy + DOOR_H + 4), (DOOR_W + 8) * z, (DOOR_H + 4) * z);
+    ctx.fillStyle = lightColor;
+    ctx.fillRect(toSX(fx - DOOR_W / 2), toSY(fy + DOOR_H), DOOR_W * z, DOOR_H * z);
+    ctx.fillStyle = '#1f1330';
+    ctx.fillRect(toSX(fx - 2),               toSY(fy + DOOR_H),        4 * z, DOOR_H * z);
+    ctx.fillRect(toSX(fx - DOOR_W / 2), toSY(fy + DOOR_H * 0.55), DOOR_W * z, 4 * z);
+
+    // --- Silo (tan cylinder + dark dome) ---
+    const SILO_X = fx + BODY_W / 2 + 90, SILO_W = 110, SILO_H = 440;
+    ctx.fillStyle = '#d6c8a3';
+    ctx.fillRect(toSX(SILO_X - SILO_W / 2), toSY(fy + SILO_H), SILO_W * z, SILO_H * z);
+    // Bands
+    ctx.fillStyle = '#9c8e6a';
+    for (let by = 60; by < SILO_H - 16; by += 80) {
+      ctx.fillRect(toSX(SILO_X - SILO_W / 2), toSY(fy + by + 3), SILO_W * z, 3 * z);
+    }
+    // Dome + finial
+    ctx.fillStyle = '#1f1330';
+    ctx.beginPath();
+    ctx.arc(toSX(SILO_X), toSY(fy + SILO_H), (SILO_W / 2) * z, Math.PI, 2 * Math.PI);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(toSX(SILO_X - 3), toSY(fy + SILO_H + 30), 6 * z, 22 * z);
+
+    // --- Cattle: silhouettes facing back toward the player ---
+    const drawCow = (cx: number): void => {
+      const cy = terrainY(cx);
+      ctx.fillStyle = '#1a1028';
+      const BW = 60, BH = 24, LH = 18, LW = 7, HS = 20, TW = 5, TH = 14;
+      ctx.fillRect(toSX(cx - BW / 2),     toSY(cy + LH + BH),  BW * z, BH * z); // body
+      ctx.fillRect(toSX(cx - BW / 2 + 3), toSY(cy + LH),       LW * z, LH * z); // front leg
+      ctx.fillRect(toSX(cx - 3),          toSY(cy + LH),       LW * z, LH * z); // mid leg
+      ctx.fillRect(toSX(cx + BW / 2 - 10), toSY(cy + LH),      LW * z, LH * z); // back leg
+      ctx.fillRect(toSX(cx - BW / 2 - HS + 4), toSY(cy + LH + BH + 3), HS * z, HS * z); // head (faces left)
+      ctx.fillRect(toSX(cx + BW / 2),     toSY(cy + LH + BH + 6), TW * z, TH * z); // tail
+    };
+    for (const dx of [470, 560, 650]) drawCow(fx + dx);
+
+    // --- Wall of spikes (the hazard past the barn) ---
+    // A vertical stone wall stands WALL_OFFSET past the house, with leftward
+    // spikes covering its house-facing edge. Fly over the barn and you'll
+    // sail straight into it.
+    {
+      const wallX = fx + WALL_OFFSET;
+      const wallTop = fy + WALL_HEIGHT;
+      // Wall body (dark stone) + inner shadow on the back
+      ctx.fillStyle = '#1f1330';
+      ctx.fillRect(toSX(wallX), toSY(wallTop), WALL_W * z, WALL_HEIGHT * z);
+      ctx.fillStyle = '#0f0820';
+      ctx.fillRect(toSX(wallX + WALL_W - 12), toSY(wallTop), 12 * z, WALL_HEIGHT * z);
+      // Leftward spikes distributed along the height
+      const spikePitch = WALL_HEIGHT / WALL_SPIKE_COUNT;
+      const spikeH = spikePitch * 0.78;
+      for (let i = 0; i < WALL_SPIKE_COUNT; i++) {
+        const baseBot = fy + i * spikePitch + (spikePitch - spikeH) / 2;
+        const baseTop = baseBot + spikeH;
+        const tipY   = baseBot + spikeH / 2;
+        ctx.fillStyle = '#8a1a1a';
+        ctx.beginPath();
+        ctx.moveTo(toSX(wallX),                  toSY(baseBot));
+        ctx.lineTo(toSX(wallX),                  toSY(baseTop));
+        ctx.lineTo(toSX(wallX - WALL_SPIKE_LEN), toSY(tipY));
+        ctx.closePath();
+        ctx.fill();
+        // Tip highlight
+        ctx.fillStyle = '#c92e2e';
+        ctx.beginPath();
+        ctx.moveTo(toSX(wallX),                      toSY(tipY + 1));
+        ctx.lineTo(toSX(wallX),                      toSY(tipY - 1));
+        ctx.lineTo(toSX(wallX - WALL_SPIKE_LEN + 2), toSY(tipY));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // --- Off-screen indicator ---
+    // While the farmhouse is too far right to render, paint a small silhouette
+    // pinned to the right edge so the player can see where they're heading.
+    // Threshold is the leftmost on-screen edge of the structure — once any
+    // part of the barn would be visible, the indicator disappears.
+    const barnLeftSX = toSX(fx - BODY_W / 2 - ROOF_OH);
+    const distToHome = LEVELS[currentLevel].endX - ball.x;
+    if (barnLeftSX > W + 20 && !won) {
+      const IX = W - 38, IY = H * 0.30;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(IX - 28, IY - 26, 60, 50);
+      // Silo
+      ctx.fillStyle = '#1f1330';
+      ctx.fillRect(IX + 8, IY - 18, 4, 18);
+      ctx.beginPath();
+      ctx.arc(IX + 10, IY - 18, 2, Math.PI, 2 * Math.PI);
+      ctx.closePath(); ctx.fill();
+      // Barn body + roof
+      ctx.fillRect(IX - 14, IY - 8, 22, 8);
+      ctx.beginPath();
+      ctx.moveTo(IX - 16, IY - 8);
+      ctx.lineTo(IX + 10, IY - 8);
+      ctx.lineTo(IX - 3,  IY - 18);
+      ctx.closePath();
+      ctx.fill();
+      // Lit door + arrow
+      ctx.fillStyle = '#ffd23f';
+      ctx.fillRect(IX - 5, IY - 5, 5, 5);
+      ctx.beginPath();
+      ctx.moveTo(IX + 16, IY - 4);
+      ctx.lineTo(IX + 24, IY);
+      ctx.lineTo(IX + 16, IY + 4);
+      ctx.closePath(); ctx.fill();
+      // Distance
+      ctx.fillStyle = '#fff';
+      ctx.font = '11px ui-monospace, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${(distToHome / 10).toFixed(0)}m`, IX, IY + 18);
+      ctx.textAlign = 'start';
+    }
+  }
+
   // Biker — orientation follows slope while rolling, velocity while airborne.
   // atan2(-vy, vx) works for both cases: on the ground vy = slope·vx, so the
   // same formula gives -atan(slope).
@@ -342,56 +618,103 @@ function draw(): void {
   const targetAngle = v > 5 ? Math.atan2(-ball.vy, ball.vx) : currentBikerAngle;
   currentBikerAngle += (targetAngle - currentBikerAngle) * 0.20;
 
-  if (bikerImgReady) {
-    const w = BIKER_W * zoom;
-    const h = BIKER_H * zoom;
+  // Wheel-anim clock — keep ticking through `won` so the wall-clock dt stays
+  // small, then on reset the animation resumes cleanly. The frame counter
+  // itself only advances while moving AND still on the bike.
+  const nowMs = performance.now();
+  const dtMs = nowMs - lastBikerAnimT;
+  lastBikerAnimT = nowMs;
+  if (spd > ANIM_MIN_SPEED && !won) bikerAnimMs += dtMs;
+  const frame = Math.floor(bikerAnimMs / BIKER_FRAME_MS) % BIKER_FRAMES;
 
-    // Frame select: time-based at BIKER_FRAME_MS per frame, but the clock
-    // only ticks while the bike is moving — wheels freeze when speed drops.
-    const nowMs = performance.now();
-    const dtMs = nowMs - lastBikerAnimT;
-    lastBikerAnimT = nowMs;
-    if (spd > ANIM_MIN_SPEED) bikerAnimMs += dtMs;
-    const frame = Math.floor(bikerAnimMs / BIKER_FRAME_MS) % BIKER_FRAMES;
-
-    ctx.save();
-    ctx.translate(bsx, bsy);
-    ctx.rotate(currentBikerAngle);
-    ctx.drawImage(
-      bikerImg,
-      frame * BIKER_VB_W, 0, BIKER_VB_W, BIKER_VB_H,
-      -w / 2, -h, w, h
-    );
-    ctx.restore();
-  } else {
-    // Fallback while the sprite is loading.
-    const br = ball.r * zoom;
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(bsx, bsy, br, 0, Math.PI * 2);
-    ctx.fill();
+  // Biker — hidden on win (entered the barn) or splatter (no more rider).
+  if (!won && splatterPos === null) {
+    if (bikerImgReady) {
+      const w = BIKER_W * zoom;
+      const h = BIKER_H * zoom;
+      ctx.save();
+      ctx.translate(bsx, bsy);
+      ctx.rotate(currentBikerAngle);
+      ctx.drawImage(
+        bikerImg,
+        frame * BIKER_VB_W, 0, BIKER_VB_W, BIKER_VB_H,
+        -w / 2, -h, w, h
+      );
+      ctx.restore();
+    } else {
+      // Fallback while the sprite is loading.
+      const br = ball.r * zoom;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(bsx, bsy, br, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
+  // Splatter — drawn at the impact point. Layered blobs + spray.
+  if (splatterPos !== null) {
+    const sx = toSX(splatterPos.x), sy = toSY(splatterPos.y);
+    ctx.fillStyle = '#8a0e0e';
+    ctx.beginPath(); ctx.arc(sx, sy, 20 * zoom, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#c92e2e';
+    for (const [dx, dy] of [[-24, -10], [22, -14], [-14, 16], [26, 6], [0, -24], [-6, 20]]) {
+      ctx.beginPath(); ctx.arc(sx + dx * zoom, sy + dy * zoom, 7 * zoom, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#5a0e0e';
+    for (const [dx, dy] of [[-34, -22], [34, -20], [-30, 26], [32, 22], [-12, -34], [14, 32], [-44, 4], [40, -6]]) {
+      ctx.beginPath(); ctx.arc(sx + dx * zoom, sy + dy * zoom, 3 * zoom, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  const remaining = Math.max(0, LEVELS[currentLevel].endX - ball.x);
   hud.textContent =
     `L${currentLevel + 1}  speed ${spd.toFixed(0)}   best ${bestSpeed.toFixed(0)}   ` +
-    `dist ${(maxDist / 10).toFixed(0)}m   zoom ${zoom.toFixed(2)}   ` +
+    `dist ${(maxDist / 10).toFixed(0)}m   home in ${(remaining / 10).toFixed(0)}m   ` +
     `${ball.grounded ? 'ROLL' : 'FLY'}${diving ? ' ▼' : ''}`;
 
   if (gameOver) {
+    const spiked = dieReason === 'spiked';
+    ctx.fillStyle = spiked ? 'rgba(60,0,0,0.55)' : 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = spiked ? '#ff6b6b' : '#fff';
+    ctx.font = 'bold 56px ui-monospace, Menlo, monospace';
+    ctx.fillText(spiked ? 'soo so dead' : 'GAME OVER', W / 2, H / 2 - 30);
+    if (!spiked) {
+      ctx.fillStyle = '#fff';
+      ctx.font = '14px ui-monospace, Menlo, monospace';
+      ctx.fillText(
+        `distance ${(maxDist / 10).toFixed(0)}m   best speed ${bestSpeed.toFixed(0)}`,
+        W / 2, H / 2 + 20
+      );
+    }
+    ctx.fillStyle = '#ffd23f';
+    ctx.font = '14px ui-monospace, Menlo, monospace';
+    ctx.fillText('press SPACE to restart', W / 2, H / 2 + 50);
+    ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  if (won) {
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#fff';
+    ctx.fillStyle = '#ffd23f';
     ctx.font = 'bold 56px ui-monospace, Menlo, monospace';
-    ctx.fillText('GAME OVER', W / 2, H / 2 - 30);
+    ctx.fillText('SAFE!', W / 2, H / 2 - 30);
+    ctx.fillStyle = '#fff';
     ctx.font = '14px ui-monospace, Menlo, monospace';
     ctx.fillText(
-      `distance ${(maxDist / 10).toFixed(0)}m   best speed ${bestSpeed.toFixed(0)}`,
+      `${LEVELS[currentLevel].name} cleared   best speed ${bestSpeed.toFixed(0)}`,
       W / 2, H / 2 + 20
     );
     ctx.fillStyle = '#ffd23f';
-    ctx.fillText('press SPACE to restart', W / 2, H / 2 + 50);
+    const nextMsg = currentLevel < LEVELS.length - 1
+      ? 'press SPACE for next level'
+      : 'press SPACE to ride again';
+    ctx.fillText(nextMsg, W / 2, H / 2 + 50);
     ctx.textAlign = 'start';
     ctx.textBaseline = 'alphabetic';
   }
@@ -404,18 +727,22 @@ function draw(): void {
     'position:fixed;top:8px;right:12px;font-size:12px;' +
     'background:rgba(0,0,0,0.5);padding:6px 8px;border-radius:4px;color:#eee;' +
     'font-family:ui-monospace,Menlo,monospace;';
+  const btnStyle =
+    'display:block;width:160px;margin:2px 0;padding:4px 8px;' +
+    'background:#222;color:#eee;border:1px solid #444;cursor:pointer;' +
+    'font:inherit;text-align:left';
   picker.innerHTML =
+    `<button data-mute style="${btnStyle};margin-bottom:6px"></button>` +
     '<div style="opacity:0.6;margin-bottom:4px">LEVEL</div>' +
     LEVELS.map((l, i) =>
-      `<button data-level="${i}" style="display:block;width:160px;margin:2px 0;padding:4px 8px;` +
-      `background:#222;color:#eee;border:1px solid #444;cursor:pointer;` +
-      `font:inherit;text-align:left">${i + 1}. ${l.name}</button>`
+      `<button data-level="${i}" style="${btnStyle}">${i + 1}. ${l.name}</button>`
     ).join('');
   document.body.appendChild(picker);
 
-  const buttons = picker.querySelectorAll<HTMLButtonElement>('button');
+  // Level picker — only matches buttons with data-level, leaves the mute btn alone.
+  const levelButtons = picker.querySelectorAll<HTMLButtonElement>('button[data-level]');
   const paint = (): void => {
-    buttons.forEach(b => {
+    levelButtons.forEach(b => {
       b.style.background = Number(b.dataset.level) === currentLevel ? '#555' : '#222';
     });
   };
@@ -427,7 +754,24 @@ function draw(): void {
     paint();
     btn.blur();
   });
+  repaintPicker = paint;
   paint();
+
+  // Mute toggle — persisted across reloads. Clicking is itself a gesture, so
+  // we ensureAudio() too in case the user mutes before any other input.
+  const muteBtn = picker.querySelector<HTMLButtonElement>('button[data-mute]')!;
+  let muted = localStorage.getItem('pumptrack-muted') === '1';
+  setMuted(muted);
+  const paintMute = (): void => { muteBtn.textContent = muted ? 'sound: off' : 'sound: on'; };
+  paintMute();
+  muteBtn.addEventListener('click', () => {
+    ensureAudio();
+    muted = !muted;
+    setMuted(muted);
+    try { localStorage.setItem('pumptrack-muted', muted ? '1' : '0'); } catch { /* ignore */ }
+    paintMute();
+    muteBtn.blur();
+  });
 }
 
 // --- Main loop ---------------------------------------------------------------

@@ -7,6 +7,17 @@ let master: GainNode;
 let pedalSrc: AudioBufferSourceNode;
 let pedalGain: GainNode;
 
+// Mute state can be set before initAudio() runs (audio is gesture-gated).
+// initAudio() reads it when setting the initial master gain; later toggles
+// ramp the gain via setTargetAtTime so the change isn't a click.
+let muted = false;
+const UNMUTED_GAIN = 0.6;
+
+export function setMuted(v: boolean): void {
+  muted = v;
+  if (ac) master.gain.setTargetAtTime(muted ? 0 : UNMUTED_GAIN, ac.currentTime, 0.02);
+}
+
 const yayBuffers: AudioBuffer[] = [];
 const YAY_FILES = ['/yay.m4a', '/yay2.m4a', '/yay3.m4a'];
 
@@ -45,7 +56,7 @@ export function initAudio(): void {
   }
   ac = new AudioContext();
   master = ac.createGain();
-  master.gain.value = 0.6;
+  master.gain.value = muted ? 0 : UNMUTED_GAIN;
   master.connect(ac.destination);
 
   // Pedalling: synthesized click-ticks, louder + faster with ground speed.
