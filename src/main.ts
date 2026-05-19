@@ -1,5 +1,5 @@
 // pumptrack — a tiny-wings-style prototype. Canvas 2D, no deps.
-import { initAudio, updateAudio, playYay, setMuted } from './audio';
+import { initAudio, updateAudio, playYay, playSheep, setMuted } from './audio';
 
 const canvas = document.getElementById('c') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
@@ -22,13 +22,19 @@ addEventListener('resize', resize);
 // FLAT_TARGET_Y in a smooth plateau around endX so the house sits on level
 // ground rather than perched on whatever hill the sines happen to produce.
 type Sine = readonly [amplitude: number, frequency: number, phase: number];
-interface Level { readonly name: string; readonly terrain: readonly Sine[]; readonly endX: number; }
+interface Level {
+  readonly name: string;
+  readonly terrain: readonly Sine[];
+  readonly endX: number;
+  // Wolves chase at a constant world-X speed. Bigger number = harder level.
+  readonly wolfSpeed: number;
+}
 
 const LEVELS: readonly Level[] = [
-  { name: 'Pump basics',  terrain: [[95, 0.0060, 1.70]],                         endX: 20500 },
+  { name: 'Pump basics',  terrain: [[95, 0.0060, 1.70]],                     endX: 20500, wolfSpeed: 700 },
   // Two incommensurate frequencies — crests vary in height and steepness
   // because the sines drift in and out of phase along x.
-  { name: 'Varied waves', terrain: [[95, 0.0060, 1.70], [28, 0.0105, 1.90]],     endX: 34000 },
+  { name: 'Varied waves', terrain: [[95, 0.0060, 1.70], [28, 0.0105, 1.90]], endX: 34000, wolfSpeed: 850 },
 ];
 let currentLevel = 0;
 const BASELINE = 260;
@@ -113,17 +119,28 @@ const WALL_SPIKE_LEN = 42;          // how far each spike protrudes leftward
 // Max ball.y at which entering the barn counts as a win.
 const WIN_MAX_Y_OFFSET = BARN_TOTAL_H;
 
+// --- Wolves ------------------------------------------------------------------
+// A pack chases from behind at a constant world-X speed (LEVEL.wolfSpeed).
+// Catch detection is X-only: if the lead wolf reaches the bike, you die —
+// flying high doesn't save you. The pack visualizes the lead with two extra
+// wolves trailing slightly. They tint red as they close in ("anger").
+const WOLF_INITIAL_GAP = 800;        // wolves spawn this far behind on reset()
+const WOLF_PACK_OFFSETS = [0, -62, -120] as const;  // lead + two trailing
+const WOLF_COLOR = '#33303a';        // dark slate; eyes are the only red bit
+
 // --- Ball --------------------------------------------------------------------
 interface Ball { x: number; y: number; vx: number; vy: number; r: number; grounded: boolean; }
 const ball: Ball = { x: 40, y: 0, vx: 340, vy: 0, r: 12, grounded: false };
 
-let bestSpeed = 0, maxDist = 0, stallT = 0, gameOver = false, won = false;
+let bestSpeed = 0, maxDist = 0, gameOver = false, won = false;
 let paused = false;
-let dieReason: 'stall' | 'spiked' | null = null;
+let dieReason: 'spiked' | 'caught' | null = null;
 let splatterPos: { x: number; y: number } | null = null;
 // prevX is the ball's x at the previous fixed step — used to detect the
 // instant of crossing endX so a high-altitude overshoot can't get retried.
 let prevX = 40;
+// X-coord of the lead wolf. Pack members are drawn at WOLF_PACK_OFFSETS.
+let wolfLeadX = 40 - WOLF_INITIAL_GAP;
 // Track continuous airborne time so we only "yay" real jumps, not hop-skips.
 let airborneT = 0;
 let yayPlayed = false;
@@ -133,12 +150,13 @@ const reset = (): void => {
   ball.x = 40; ball.vx = 340; ball.vy = 0;
   ball.y = terrainY(ball.x) + 60;
   ball.grounded = false;
-  bestSpeed = 0; maxDist = 0; stallT = 0;
+  bestSpeed = 0; maxDist = 0;
   gameOver = false; won = false;
   paused = false;
   dieReason = null;
   splatterPos = null;
   prevX = ball.x;
+  wolfLeadX = ball.x - WOLF_INITIAL_GAP;
   airborneT = 0;
   yayPlayed = false;
 };
@@ -212,8 +230,6 @@ const G_AIR_DIVE    = 2400;
 const G_GROUND      = 900;
 const G_GROUND_DIVE = 1700;
 const FRICTION      = 0.004;
-const STALL_SPD     = 40;
-const STALL_TIME    = 1.2;
 
 // Fixed timestep keeps physics deterministic across framerates.
 const FIXED_DT = 1 / 240;
@@ -326,6 +342,17 @@ function step(dt: number): void {
   if (spd > bestSpeed) bestSpeed = spd;
   if (ball.x > maxDist) maxDist = ball.x;
 
+  // Wolves close the gap at a constant world-X speed. Pure X-comparison
+  // catch — flying high doesn't save you, only outpacing them does.
+  wolfLeadX += LEVELS[currentLevel].wolfSpeed * dt;
+  if (wolfLeadX >= ball.x) {
+    gameOver = true;
+    dieReason = 'caught';
+    splatterPos = { x: ball.x, y: ball.y };
+    playSheep();
+    return;
+  }
+
   const ex = LEVELS[currentLevel].endX;
   const winMaxY = FLAT_TARGET_Y + WIN_MAX_Y_OFFSET;
   const wallX = ex + WALL_OFFSET;
@@ -344,12 +371,11 @@ function step(dt: number): void {
     gameOver = true;
     dieReason = 'spiked';
     splatterPos = { x: wallX, y: ball.y };
+    playSheep();
     prevX = ball.x;
     return;
   }
 
-  if (spd < STALL_SPD) stallT += dt; else stallT = 0;
-  if (stallT > STALL_TIME) { gameOver = true; dieReason = 'stall'; }
 
   prevX = ball.x;
 
@@ -617,6 +643,96 @@ function draw(): void {
     }
   }
 
+  // --- Wolves: pack chasing from the left. Constant dark color; eyes glow red.
+  //     All move together at LEVEL.wolfSpeed.
+  {
+    const gap = ball.x - wolfLeadX;
+    const drawWolf = (cx: number): void => {
+      const cy = terrainY(cx);
+      // Dims in world units — ~40% bigger than v1, with a snout + drooping tail.
+      const BW = 56;   // body length
+      const BH = 16;   // body height
+      const LH = 18;   // leg length
+      const LW = 4;    // leg width
+      const NW = 16;   // neck/head block width
+      const NH = 18;   // neck/head block height (rises above body)
+      const SW = 16;   // snout length forward of head
+      const SH = 8;    // snout height
+      // Trot cycle: legs alternate every 110ms.
+      const phase = Math.floor(performance.now() / 110) % 2;
+      const liftA = phase === 0 ? 0 : 4;
+      const liftB = phase === 0 ? 4 : 0;
+
+      ctx.fillStyle = WOLF_COLOR;
+      // Body
+      ctx.fillRect(toSX(cx - BW / 2), toSY(cy + LH + BH), BW * zoom, BH * zoom);
+      // Drooping tail — two stepped rects sloping back-and-down from rear-top.
+      ctx.fillRect(toSX(cx - BW / 2 - 8),  toSY(cy + LH + BH - 2), 8 * zoom, 6 * zoom);
+      ctx.fillRect(toSX(cx - BW / 2 - 16), toSY(cy + LH + BH - 8), 8 * zoom, 6 * zoom);
+      ctx.fillRect(toSX(cx - BW / 2 - 22), toSY(cy + LH + BH - 13), 6 * zoom, 5 * zoom);
+      // 4 legs — alternating lift heights for the trot animation
+      ctx.fillRect(toSX(cx - BW / 2 + 4),    toSY(cy + LH - liftA), LW * zoom, (LH - liftA) * zoom);
+      ctx.fillRect(toSX(cx - BW / 2 + 16),   toSY(cy + LH - liftB), LW * zoom, (LH - liftB) * zoom);
+      ctx.fillRect(toSX(cx + BW / 2 - 20),   toSY(cy + LH - liftA), LW * zoom, (LH - liftA) * zoom);
+      ctx.fillRect(toSX(cx + BW / 2 - 8),    toSY(cy + LH - liftB), LW * zoom, (LH - liftB) * zoom);
+      // Neck/head — taller block rising above body, at the front (right)
+      ctx.fillRect(toSX(cx + BW / 2 - 4), toSY(cy + LH + BH + NH - 2), NW * zoom, NH * zoom);
+      // Snout — extends forward from lower half of head
+      ctx.fillRect(toSX(cx + BW / 2 + NW - 4), toSY(cy + LH + BH + 6), SW * zoom, SH * zoom);
+      // Pointy ears
+      const earBaseY = cy + LH + BH + NH - 2;
+      ctx.beginPath();
+      ctx.moveTo(toSX(cx + BW / 2 - 2),  toSY(earBaseY));
+      ctx.lineTo(toSX(cx + BW / 2 + 3),  toSY(earBaseY));
+      ctx.lineTo(toSX(cx + BW / 2 + 0.5), toSY(earBaseY + 7));
+      ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(toSX(cx + BW / 2 + 6),  toSY(earBaseY));
+      ctx.lineTo(toSX(cx + BW / 2 + 11), toSY(earBaseY));
+      ctx.lineTo(toSX(cx + BW / 2 + 8.5), toSY(earBaseY + 7));
+      ctx.closePath(); ctx.fill();
+      // Red eye on the snout-side of the head
+      ctx.fillStyle = '#ff2a2a';
+      ctx.fillRect(toSX(cx + BW / 2 + NW - 6), toSY(cy + LH + BH + 16), 3 * zoom, 3 * zoom);
+    };
+    for (const off of WOLF_PACK_OFFSETS) drawWolf(wolfLeadX + off);
+
+    // --- Off-screen indicator (mirror of the house indicator, left edge) ---
+    const wsx = toSX(wolfLeadX);
+    if (wsx < -20 && !won && !gameOver) {
+      const IX = 40, IY = H * 0.30;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(IX - 26, IY - 24, 60, 48);
+      // Wolf silhouette
+      ctx.fillStyle = WOLF_COLOR;
+      ctx.fillRect(IX - 8, IY - 6, 18, 8);    // body
+      ctx.fillRect(IX - 8, IY + 2, 3,  6);    // back leg
+      ctx.fillRect(IX + 7, IY + 2, 3,  6);    // front leg
+      ctx.fillRect(IX + 8, IY - 12, 8, 8);    // head
+      ctx.beginPath();
+      ctx.moveTo(IX + 9,  IY - 12);
+      ctx.lineTo(IX + 12, IY - 12);
+      ctx.lineTo(IX + 10, IY - 16);
+      ctx.closePath(); ctx.fill();
+      // Red eye
+      ctx.fillStyle = '#ff3030';
+      ctx.fillRect(IX + 13, IY - 9, 2, 2);
+      // Arrow pointing left (where the wolves are)
+      ctx.fillStyle = '#ff3030';
+      ctx.beginPath();
+      ctx.moveTo(IX - 14, IY);
+      ctx.lineTo(IX - 22, IY - 5);
+      ctx.lineTo(IX - 22, IY + 5);
+      ctx.closePath(); ctx.fill();
+      // Distance
+      ctx.fillStyle = '#fff';
+      ctx.font = '11px ui-monospace, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${(gap / 10).toFixed(0)}m`, IX, IY + 20);
+      ctx.textAlign = 'start';
+    }
+  }
+
   // Biker — orientation follows slope while rolling, velocity while airborne.
   // atan2(-vy, vx) works for both cases: on the ground vy = slope·vx, so the
   // same formula gives -atan(slope).
@@ -674,15 +790,15 @@ function draw(): void {
   }
 
   if (gameOver) {
-    const spiked = dieReason === 'spiked';
-    ctx.fillStyle = spiked ? 'rgba(60,0,0,0.55)' : 'rgba(0,0,0,0.55)';
+    const bloody = dieReason === 'spiked' || dieReason === 'caught';
+    ctx.fillStyle = bloody ? 'rgba(60,0,0,0.55)' : 'rgba(0,0,0,0.55)';
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = spiked ? '#ff6b6b' : '#fff';
+    ctx.fillStyle = bloody ? '#ff6b6b' : '#fff';
     ctx.font = 'bold 56px ui-monospace, Menlo, monospace';
-    ctx.fillText(spiked ? 'soo so dead' : 'GAME OVER', W / 2, H / 2 - 30);
-    if (!spiked) {
+    ctx.fillText(bloody ? 'soo so dead' : 'GAME OVER', W / 2, H / 2 - 30);
+    if (!bloody) {
       ctx.fillStyle = '#fff';
       ctx.font = '14px ui-monospace, Menlo, monospace';
       ctx.fillText(
@@ -810,7 +926,13 @@ function frame(): void {
   acc += dt;
   while (acc >= FIXED_DT) { step(FIXED_DT); acc -= FIXED_DT; }
   draw();
-  updateAudio(ball.grounded, Math.hypot(ball.vx, ball.vy));
+  // Wolf "visibility" for snarl gain. Tied to camera, not a fixed world span:
+  // audible band stretches one full screen-width (in world units) behind the
+  // bike, so as you zoom out the wolves audibly bleed in from further back.
+  // 0 = at/past that band's far edge, 1 = at the bike.
+  const audibleSpanWorld = W / currentZoom;
+  const wolfVis = 1 - (ball.x - wolfLeadX) / audibleSpanWorld;
+  updateAudio(ball.grounded, Math.hypot(ball.vx, ball.vy), wolfVis);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

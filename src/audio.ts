@@ -18,8 +18,21 @@ export function setMuted(v: boolean): void {
   if (ac) master.gain.setTargetAtTime(muted ? 0 : UNMUTED_GAIN, ac.currentTime, 0.02);
 }
 
-const yayBuffers: AudioBuffer[] = [];
-const YAY_FILES = ['/yay.m4a', '/yay2.m4a', '/yay3.m4a'];
+let yayBuffer: AudioBuffer | null = null;
+let sheepBuffer: AudioBuffer | null = null;
+
+// Snarl is a looping wolf sound; gain rises as the pack closes in.
+// Set well above 1.0 — snarls are the headline sound; pedal/yay/sheep are
+// duck-mixed below it via their own sub-gain nodes.
+let snarlSrc: AudioBufferSourceNode | null = null;
+let snarlGain: GainNode | null = null;
+const SNARL_MAX_GAIN = 1.5;
+
+// Sub-mix gains so the relative levels of one-shots and pedalling don't
+// drown out the snarl. Tweak these, not master.
+const PEDAL_MAX = 0.08;
+const YAY_GAIN = 0.45;
+const SHEEP_GAIN = 0.6;
 
 function pedalLoop(): AudioBuffer {
   const sr = ac!.sampleRate;
@@ -36,17 +49,44 @@ function pedalLoop(): AudioBuffer {
   return buf;
 }
 
-async function loadYays(): Promise<void> {
-  await Promise.all(YAY_FILES.map(async (path) => {
-    try {
-      const res = await fetch(path);
-      const arr = await res.arrayBuffer();
-      const buf = await ac!.decodeAudioData(arr);
-      yayBuffers.push(buf);
-    } catch {
-      // Skip this one — others will still work.
-    }
-  }));
+async function loadYay(): Promise<void> {
+  try {
+    const res = await fetch('/yay.mp3');
+    const arr = await res.arrayBuffer();
+    yayBuffer = await ac!.decodeAudioData(arr);
+  } catch {
+    // Missing — yays just won't play.
+  }
+}
+
+async function loadSheep(): Promise<void> {
+  try {
+    const res = await fetch('/sheep.mp3');
+    const arr = await res.arrayBuffer();
+    sheepBuffer = await ac!.decodeAudioData(arr);
+  } catch {
+    // Missing — death is silent.
+  }
+}
+
+async function loadSnarl(): Promise<void> {
+  if (!ac) return;
+  try {
+    const res = await fetch('/snarl.mp3');
+    const arr = await res.arrayBuffer();
+    const buf = await ac.decodeAudioData(arr);
+    // Loop the snarl through its own gain node so we can scale by proximity.
+    snarlGain = ac.createGain();
+    snarlGain.gain.value = 0;
+    snarlGain.connect(master);
+    snarlSrc = ac.createBufferSource();
+    snarlSrc.buffer = buf;
+    snarlSrc.loop = true;
+    snarlSrc.connect(snarlGain);
+    snarlSrc.start();
+  } catch {
+    // Skip if missing; wolves are still visible.
+  }
 }
 
 export function initAudio(): void {
@@ -69,29 +109,49 @@ export function initAudio(): void {
   pedalGain.connect(master);
   pedalSrc.start();
 
-  void loadYays();
+  void loadYay();
+  void loadSheep();
+  void loadSnarl();
 }
 
-export function updateAudio(grounded: boolean, speed: number): void {
+export function updateAudio(grounded: boolean, speed: number, wolfVis: number): void {
   if (!ac) return;
   const t = ac.currentTime;
   // Pedalling only; yay is fired per-takeoff from main.ts.
-  const pedalTarget = grounded ? Math.min(0.25, speed / 1200) : 0;
+  const pedalTarget = grounded ? Math.min(PEDAL_MAX, speed / 3000) : 0;
   pedalGain.gain.setTargetAtTime(pedalTarget, t, 0.04);
   const rate = 0.4 + Math.min(2.5, speed / 300);
   pedalSrc.playbackRate.setTargetAtTime(rate, t, 0.05);
+  // Snarl scales with the wolf's camera-relative position: 0 = a full screen
+  // behind, 1 = at the bike. Sqrt curve so they're already clearly audible
+  // when on-screen, not just when they're about to catch you.
+  if (snarlGain) {
+    const v = Math.max(0, Math.min(1, wolfVis));
+    snarlGain.gain.setTargetAtTime(Math.sqrt(v) * SNARL_MAX_GAIN, t, 0.1);
+  }
 }
 
 // Fire once per real jump. If a previous yay is still playing, skip — no
-// layering, no cut-off. Picks one of the loaded clips at random.
+// layering, no cut-off.
 let yayPlaying = false;
 export function playYay(): void {
-  if (!ac || yayBuffers.length === 0 || yayPlaying) return;
-  const buf = yayBuffers[Math.floor(Math.random() * yayBuffers.length)];
+  if (!ac || !yayBuffer || yayPlaying) return;
   const src = ac.createBufferSource();
-  src.buffer = buf;
-  src.connect(master);
+  src.buffer = yayBuffer;
+  const g = ac.createGain();
+  g.gain.value = YAY_GAIN;
+  src.connect(g).connect(master);
   src.onended = () => { yayPlaying = false; };
   src.start();
   yayPlaying = true;
+}
+
+export function playSheep(): void {
+  if (!ac || !sheepBuffer) return;
+  const src = ac.createBufferSource();
+  src.buffer = sheepBuffer;
+  const g = ac.createGain();
+  g.gain.value = SHEEP_GAIN;
+  src.connect(g).connect(master);
+  src.start();
 }
