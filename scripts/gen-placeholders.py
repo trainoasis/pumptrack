@@ -121,68 +121,13 @@ def gen_biker():
             _draw_wheel(buf, W, H, ox + axle[0], axle[1], spoke_phase)
     return W, H, buf
 
-# --- terrain tile 32x32 (tileable on both axes) ------------------------------
-# Fills the hill interior. Scrolls and zooms with the world.
-def gen_terrain():
-    W, H = 32, 32
-    BASE  = (45, 27, 61, 255)
-    LIGHT = (62, 42, 84, 255)
-    DARK  = (32, 18, 46, 255)
-    buf = [BASE] * (W * H)
-    # Hand-placed speckles, kept away from the edges so the seam is invisible.
-    spots = [(5, 4, LIGHT), (14, 8, DARK), (22, 3, LIGHT),
-             (28, 14, DARK), (3, 16, DARK), (18, 19, LIGHT),
-             (10, 25, DARK), (26, 27, LIGHT)]
-    for cx, cy, c in spots:
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if abs(dx) + abs(dy) <= 1:
-                    setpx(buf, W, H, cx + dx, cy + dy, c)
-    return W, H, buf
-
-# --- background layers (tileable on X) ---------------------------------------
-def gen_bg_far():
-    W, H = 512, 256
-    buf = make(W, H)
-    # Two periodic sines so the silhouette tiles cleanly at x=W.
-    def silhouette(x):
-        a = 60 * math.sin(2 * math.pi * x / W * 1) + 30 * math.sin(2 * math.pi * x / W * 3 + 1.2)
-        return int(H - 80 + a)
-    MTN = (62, 48, 84, 255)   # muted purple
-    for x in range(W):
-        top = max(0, silhouette(x))
-        for y in range(top, H):
-            buf[y * W + x] = MTN
-    return W, H, buf
-
-def gen_bg_near():
-    W, H = 512, 192
-    buf = make(W, H)
-    def silhouette(x):
-        a = 30 * math.sin(2 * math.pi * x / W * 2 + 0.5) + 14 * math.sin(2 * math.pi * x / W * 5 + 2.1)
-        return int(H - 60 + a)
-    HILL = (38, 26, 56, 255)  # darker purple
-    TREE = (24, 18, 38, 255)
-    for x in range(W):
-        top = max(0, silhouette(x))
-        for y in range(top, H):
-            buf[y * W + x] = HILL
-    # A few "tree" blips along the ridge for texture; periodic so it tiles.
-    for k in range(20):
-        x = int((k * W / 20 + 7) % W)
-        top = silhouette(x)
-        for dy in range(0, 8):
-            for dx in range(-1, 2):
-                xi = (x + dx) % W
-                if 0 <= top - dy < H:
-                    buf[(top - dy) * W + xi] = TREE
-    return W, H, buf
+# NOTE: terrain, hills, clouds, the barn and the wolves are all drawn as cartoon
+# vector art directly in src/main.ts now — there are no scenery image assets to
+# generate. The only runtime PNG is the pixel-art biker sprite strip below.
 
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
-    for name, gen in [('biker.png', gen_biker),
-                      ('terrain.png', gen_terrain),
-                      ('bg-far.png', gen_bg_far), ('bg-near.png', gen_bg_near)]:
+    for name, gen in [('biker.png', gen_biker)]:
         path = os.path.join(OUT, name)
         if os.path.exists(path) and not FORCE:
             print(f'skip {path} (exists; pass --force to overwrite)')

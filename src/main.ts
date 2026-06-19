@@ -96,14 +96,11 @@ const terrainCurvature = (x: number): number => {
 };
 
 // --- Farmhouse + spike ceiling -----------------------------------------------
-// Barn dimensions live at module scope because the spike collision logic
-// needs them. If you re-tune any of these, both render and physics update.
-const BARN_BODY_W = 540;
+// Barn height at module scope: the win test ("did you clear the roof apex?")
+// keys off BARN_TOTAL_H. The barn's drawn size lives in the renderer; this
+// stays the physics source of truth for flying "into" vs "over" the house.
 const BARN_BODY_H = 280;
 const BARN_ROOF_H = 180;
-const BARN_ROOF_OH = 22;
-const BARN_DOOR_W = 88;
-const BARN_DOOR_H = 144;
 const BARN_TOTAL_H = BARN_BODY_H + BARN_ROOF_H;  // roof apex above plateau ground
 
 // Wall of spikes — stands WALL_OFFSET past the farmhouse with spikes on its
@@ -125,8 +122,8 @@ const WIN_MAX_Y_OFFSET = BARN_TOTAL_H;
 // flying high doesn't save you. The pack visualizes the lead with two extra
 // wolves trailing slightly. They tint red as they close in ("anger").
 const WOLF_INITIAL_GAP = 800;        // wolves spawn this far behind on reset()
-const WOLF_PACK_OFFSETS = [0, -62, -120] as const;  // lead + two trailing
-const WOLF_COLOR = '#33303a';        // dark slate; eyes are the only red bit
+const WOLF_PACK_OFFSETS = [0, -95, -185] as const;  // lead + two trailing (world X)
+const WOLF_COLOR = '#33303a';        // dark slate; used by the off-screen indicator
 
 // --- Ball --------------------------------------------------------------------
 interface Ball { x: number; y: number; vx: number; vy: number; r: number; grounded: boolean; }
@@ -247,27 +244,64 @@ let bikerImgReady = false;
 bikerImg.addEventListener('load', () => { bikerImgReady = true; });
 bikerImg.src = '/biker.png';
 
-// Terrain fill tile (tileable both axes). Scrolls + zooms with the world.
-// Replace /public/terrain.png to re-skin.
-const terrainTile = new Image();
-let terrainPattern: CanvasPattern | null = null;
-terrainTile.addEventListener('load', () => {
-  terrainPattern = ctx.createPattern(terrainTile, 'repeat');
-});
-terrainTile.src = '/terrain.png';
-// Each tile pixel = TERRAIN_TILE_SCALE world units (matches bg parallax 2× scale).
-const TERRAIN_TILE_SCALE = 2;
+// --- Cartoon scenery ---------------------------------------------------------
+// Everything below the biker sprite is drawn as flat cartoon vector art (no
+// photos): a soft sky, fluffy clouds, layered rolling hills with little trees,
+// and a flat-green grass ground. Hand-illustrated storybook look.
+const GRASS_BODY = '#74c14e';   // main ground fill
+const GRASS_TOP  = '#8ed863';   // sunlit band under the crest
+const GRASS_LINE = '#3f7d2b';   // crest outline
+const GRASS_LIP  = '#c4f08a';   // bright highlight on the very lip
 
-// Parallax background layers (tileable on X). Replace PNGs in /public to re-skin.
-const bgFar = new Image();
-let bgFarReady = false;
-bgFar.addEventListener('load', () => { bgFarReady = true; });
-bgFar.src = '/bg-far.png';
+// A rolling-hill band: flat fill + matching darker edge, its own gently-rolling
+// profile, a parallax factor (slower = further) and a fixed screen anchor so it
+// never bobs with the vertical camera. `trees` dots cartoon trees on the ridge.
+interface HillLayer {
+  fill: string; edge: string; factor: number; baseY: number;
+  amp: number; len: number; seed: number; trees?: string; treeStep?: number;
+}
+const HILL_LAYERS: readonly HillLayer[] = [
+  { fill: '#bfe3b3', edge: '#aed8a1', factor: 0.08, baseY: 0.52, amp: 30, len: 560, seed: 0.0 },
+  { fill: '#9fd58c', edge: '#8bc977', factor: 0.16, baseY: 0.64, amp: 44, len: 440, seed: 1.7,
+    trees: '#5fa256', treeStep: 520 },
+  { fill: '#83c86e', edge: '#6eb95a', factor: 0.30, baseY: 0.78, amp: 58, len: 360, seed: 3.1,
+    trees: '#4f9149', treeStep: 360 },
+];
 
-const bgNear = new Image();
-let bgNearReady = false;
-bgNear.addEventListener('load', () => { bgNearReady = true; });
-bgNear.src = '/bg-near.png';
+// Hill silhouette height (screen Y) at parallax-world coordinate u. Two sines
+// of incommensurate frequency so crests don't repeat obviously.
+const hillProfile = (u: number, L: HillLayer): number =>
+  L.amp * (0.62 * Math.sin(u / L.len + L.seed) + 0.38 * Math.sin(2.3 * u / L.len + L.seed * 2));
+
+// A fluffy cartoon cloud: overlapping white lobes with a faint cool underside.
+function drawCloud(g: CanvasRenderingContext2D, cx: number, cy: number, s: number): void {
+  const lobes = [[-1.9, 0.15, 0.95], [-0.95, -0.35, 1.2], [0.1, -0.5, 1.35],
+                 [1.1, -0.25, 1.1], [1.95, 0.15, 0.9], [0, 0.2, 1.4]];
+  g.fillStyle = '#cfe0ea';
+  for (const [dx, dy, r] of lobes) {
+    g.beginPath(); g.arc(cx + dx * 22 * s, cy + dy * 22 * s + 5 * s, r * 18 * s, 0, Math.PI * 2); g.fill();
+  }
+  g.fillStyle = '#ffffff';
+  for (const [dx, dy, r] of lobes) {
+    g.beginPath(); g.arc(cx + dx * 22 * s, cy + dy * 22 * s, r * 18 * s, 0, Math.PI * 2); g.fill();
+  }
+}
+
+// A round cartoon tree standing on a hill: trunk + two stacked canopy blobs,
+// shaded a touch darker on the lower-right.
+function drawTree(g: CanvasRenderingContext2D, x: number, baseY: number, h: number, leaf: string): void {
+  const tw = h * 0.16;
+  g.fillStyle = '#7a5230';
+  g.fillRect(x - tw / 2, baseY - h * 0.42, tw, h * 0.42);
+  const shade = '#000000';
+  for (const [dx, dy, r] of [[0, -0.62, 0.46], [-0.28, -0.4, 0.38], [0.28, -0.4, 0.38]] as const) {
+    g.fillStyle = leaf;
+    g.beginPath(); g.arc(x + dx * h, baseY + dy * h, r * h, 0, Math.PI * 2); g.fill();
+    g.save(); g.globalAlpha = 0.12; g.fillStyle = shade;
+    g.beginPath(); g.arc(x + dx * h + r * h * 0.3, baseY + dy * h + r * h * 0.3, r * h * 0.7, 0, Math.PI * 2); g.fill();
+    g.restore();
+  }
+}
 
 // Per-frame native size; sheet is BIKER_FRAMES × BIKER_VB_W wide.
 const BIKER_VB_W = 64;
@@ -417,63 +451,96 @@ function draw(): void {
   const toSX = (wx: number): number => (wx - camX) * zoom + W / 2;
   const toSY = (wy: number): number => (camY - wy) * zoom + H / 2;
 
-  // Sky
+  // Sky — soft storybook daylight: pale blue overhead to a warm pale horizon.
   const sky = ctx.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#122a4d');
-  sky.addColorStop(1, '#f4a259');
+  sky.addColorStop(0.00, '#7ec6ef');
+  sky.addColorStop(0.55, '#b6e2f2');
+  sky.addColorStop(1.00, '#eaf6e2');
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, W, H);
 
-  // Parallax — layers scroll slower than the camera (factor < 1) and tile on X.
-  // Anchored to a fixed screen Y so they don't bob with vertical camera movement.
-  // PIXEL_SCALE: integer upscale of native art so it stays crisp.
-  const PIXEL_SCALE = 2;
-  const drawParallax = (img: HTMLImageElement, factor: number, screenBottomY: number): void => {
-    const dw = img.width  * PIXEL_SCALE;
-    const dh = img.height * PIXEL_SCALE;
-    const yTop = screenBottomY - dh;
-    // Use modulo with positive result so scrolling works either direction.
-    let offset = -((camX * factor) % dw);
-    if (offset > 0) offset -= dw;
-    for (let x = offset; x < W; x += dw) ctx.drawImage(img, x, yTop, dw, dh);
-  };
-  if (bgFarReady)  drawParallax(bgFar,  0.10, H * 0.78);
-  if (bgNearReady) drawParallax(bgNear, 0.30, H * 0.92);
+  // Clouds — drift slowly (slowest parallax), wrap across a fixed world period
+  // so they recycle as the camera moves. Fixed screen band, no vertical bob.
+  {
+    const period = 900;                     // world spacing between clouds
+    const scroll = camX * 0.05;
+    const first = Math.floor((scroll - 200) / period);
+    for (let i = first; i * period - scroll < W + 200; i++) {
+      const sx = i * period - scroll;
+      // Deterministic per-cloud jitter so each looks a little different.
+      const j = Math.sin(i * 12.9898) * 43758.5453;
+      const jit = j - Math.floor(j);
+      const cy = H * (0.12 + 0.16 * (Math.sin(i * 2.1) * 0.5 + 0.5));
+      drawCloud(ctx, sx + jit * 120, cy, 0.7 + jit * 0.6);
+    }
+  }
 
-  // Terrain
+  // Rolling hill layers — flat fills, each with its own profile + parallax,
+  // anchored to a fixed screen Y. Drawn far → near so nearer hills overlap.
+  for (const L of HILL_LAYERS) {
+    const baseY = H * L.baseY;
+    const scroll = camX * L.factor;
+    ctx.fillStyle = L.fill;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let sx = 0; sx <= W; sx += 8) {
+      ctx.lineTo(sx, baseY - hillProfile(sx + scroll, L));
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+    // A soft lighter rim along the ridge for a sunlit top.
+    ctx.strokeStyle = L.edge;
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (let sx = 0; sx <= W; sx += 8) {
+      const y = baseY - hillProfile(sx + scroll, L);
+      if (sx === 0) ctx.moveTo(sx, y); else ctx.lineTo(sx, y);
+    }
+    ctx.stroke();
+    // Little trees dotted along the ridge of the tree-bearing layers.
+    if (L.trees && L.treeStep) {
+      const step = L.treeStep;
+      const f = Math.floor((scroll - 100) / step);
+      for (let i = f; i * step - scroll < W + 100; i++) {
+        const sx = i * step - scroll;
+        const jr = Math.abs(Math.sin(i * 7.13));         // 0..1 deterministic
+        const ty = baseY - hillProfile(sx + scroll, L);
+        drawTree(ctx, sx + jr * 60, ty + 4, 30 + jr * 16, L.trees);
+      }
+    }
+  }
+
+  // Ground — flat cartoon grass following the playable terrain contour.
   const worldHalfW = (W / 2) / zoom;
   const xStart = camX - worldHalfW - 10;
   const xEnd   = camX + worldHalfW + 10;
   const STEP = Math.max(2, 4 / zoom);
 
-  if (terrainPattern) {
-    // Map pattern (tile) coords to canvas coords so the tile is anchored to
-    // world (0,0) and scales+scrolls with the camera.
-    const s = TERRAIN_TILE_SCALE * zoom;
-    terrainPattern.setTransform(new DOMMatrix([
-      s, 0, 0, s,
-      W / 2 - camX * zoom,
-      H / 2 + camY * zoom,
-    ]));
-    ctx.fillStyle = terrainPattern;
-  } else {
-    ctx.fillStyle = '#2d1b3d';
-  }
-  ctx.beginPath();
-  ctx.moveTo(toSX(xStart), H);
-  for (let x = xStart; x <= xEnd; x += STEP) ctx.lineTo(toSX(x), toSY(terrainY(x)));
-  ctx.lineTo(toSX(xEnd), H);
-  ctx.closePath();
-  ctx.fill();
+  // Build the surface contour once; reuse for fill bands and the crest line.
+  const surface: Array<[number, number]> = [];
+  for (let x = xStart; x <= xEnd; x += STEP) surface.push([toSX(x), toSY(terrainY(x))]);
 
-  ctx.strokeStyle = '#ff6b6b';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  for (let x = xStart; x <= xEnd; x += STEP) {
-    const sx = toSX(x), sy = toSY(terrainY(x));
-    if (x === xStart) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
-  }
-  ctx.stroke();
+  const fillBelow = (color: string, drop: number): void => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(surface[0][0], surface[0][1] + drop);
+    for (const [sx, sy] of surface) ctx.lineTo(sx, sy + drop);
+    ctx.lineTo(surface[surface.length - 1][0], H);
+    ctx.lineTo(surface[0][0], H);
+    ctx.closePath();
+    ctx.fill();
+  };
+  fillBelow(GRASS_TOP, 0);                       // sunlit band starts at the crest
+  fillBelow(GRASS_BODY, 16 * zoom);              // darker body a touch lower
+
+  // Crest: dark outline with a bright lip on top — the classic cartoon edge.
+  const crest = new Path2D();
+  surface.forEach(([sx, sy], i) => { if (i === 0) crest.moveTo(sx, sy); else crest.lineTo(sx, sy); });
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = GRASS_LINE; ctx.lineWidth = 5; ctx.stroke(crest);
+  ctx.strokeStyle = GRASS_LIP;  ctx.lineWidth = 2; ctx.stroke(crest);
 
   // Farmhouse + cattle — anchored at the level's endX (door is at endX so the
   // bike arrives at the door, not at the wall). Drawn before the biker so the
@@ -483,72 +550,69 @@ function draw(): void {
     const fx = LEVELS[currentLevel].endX;
     const fy = terrainY(fx);
     const z = zoom;
-    // Windows + door are dim until the rider arrives; on win the lights snap on.
-    const lightColor = won ? '#ffd23f' : '#3a2a4a';
 
-    // --- Barn body (red planks) ---
-    // Aliased to the module-level BARN_* constants so the spike-collision
-    // physics and the renderer can't drift out of sync.
-    const BODY_W = BARN_BODY_W, BODY_H = BARN_BODY_H, ROOF_H = BARN_ROOF_H, ROOF_OH = BARN_ROOF_OH;
-    ctx.fillStyle = '#a83a3a';
-    ctx.fillRect(toSX(fx - BODY_W / 2), toSY(fy + BODY_H), BODY_W * z, BODY_H * z);
-    // Vertical plank shadow lines
-    ctx.fillStyle = '#7a2828';
-    for (let px = -BODY_W / 2 + 32; px < BODY_W / 2 - 24; px += 56) {
-      ctx.fillRect(toSX(fx + px), toSY(fy + BODY_H - 6), 2 * z, (BODY_H - 12) * z);
-    }
-    // Steep gable roof with slight overhang
-    ctx.fillStyle = '#1f1330';
+    // --- Barn (cartoon red barn with a gambrel roof, the finish line) ---
+    // The big door sits at endX so the rider arrives at the door. Bold dark
+    // outlines + flat fills give the storybook look. Windows + door light up on
+    // a win. All dims are world units; outline widths scale with zoom.
+    const BODY_W = 520, BODY_H = 250, ROOF_H = 132, ROOF_OH = 34;
+    const bodyLeft = fx - 150;                 // door (at fx) lands in the left third
+    const cxBody = bodyLeft + BODY_W / 2;
+    const barnLeftWX = bodyLeft - ROOF_OH;     // leftmost edge, for the off-screen cue
+    const OUT = '#5a201a';
+    const lit = won ? '#ffd23f' : '#f4e3b0';
+    ctx.lineJoin = 'round';
+    // Body
+    ctx.fillStyle = '#d6483b'; ctx.strokeStyle = OUT; ctx.lineWidth = 4 * z;
     ctx.beginPath();
-    ctx.moveTo(toSX(fx - BODY_W / 2 - ROOF_OH), toSY(fy + BODY_H));
-    ctx.lineTo(toSX(fx + BODY_W / 2 + ROOF_OH), toSY(fy + BODY_H));
-    ctx.lineTo(toSX(fx),                        toSY(fy + BODY_H + ROOF_H));
-    ctx.closePath();
-    ctx.fill();
-    // Loft window (triangle in the gable) — dim until win, yellow on win
-    ctx.fillStyle = lightColor;
+    ctx.rect(toSX(bodyLeft), toSY(fy + BODY_H), BODY_W * z, BODY_H * z);
+    ctx.fill(); ctx.stroke();
+    // Gambrel gable roof: steep lower slope to a knee, shallow upper to the ridge.
+    const roofPt = (rx: number, ry: number): [number, number] => [toSX(rx), toSY(fy + ry)];
+    const roof: Array<[number, number]> = [
+      roofPt(bodyLeft - ROOF_OH, BODY_H),
+      roofPt(bodyLeft + BODY_W * 0.18, BODY_H + ROOF_H * 0.60),
+      roofPt(cxBody, BODY_H + ROOF_H),
+      roofPt(bodyLeft + BODY_W * 0.82, BODY_H + ROOF_H * 0.60),
+      roofPt(bodyLeft + BODY_W + ROOF_OH, BODY_H),
+    ];
+    ctx.fillStyle = '#9c352b';
     ctx.beginPath();
-    ctx.moveTo(toSX(fx - 28), toSY(fy + BODY_H + ROOF_H * 0.35));
-    ctx.lineTo(toSX(fx + 28), toSY(fy + BODY_H + ROOF_H * 0.35));
-    ctx.lineTo(toSX(fx),      toSY(fy + BODY_H + ROOF_H * 0.78));
-    ctx.closePath();
-    ctx.fill();
-    // Side windows with cross-frame
-    const drawWindow = (cx: number, baseY: number, w: number, h: number): void => {
-      ctx.fillStyle = lightColor;
-      ctx.fillRect(toSX(cx - w / 2), toSY(baseY + h), w * z, h * z);
-      ctx.fillStyle = '#1f1330';
-      ctx.fillRect(toSX(cx - 1),         toSY(baseY + h),       2 * z, h * z);
-      ctx.fillRect(toSX(cx - w / 2),     toSY(baseY + h / 2),   w * z, 2 * z);
+    roof.forEach(([sx, sy], i) => i === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy));
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    // White-framed loft window in the gable.
+    const win = (cx: number, by: number, w: number, h: number): void => {
+      ctx.fillStyle = '#f7f2e6'; ctx.strokeStyle = OUT; ctx.lineWidth = 3 * z;
+      ctx.beginPath(); ctx.rect(toSX(cx - w / 2), toSY(fy + by + h), w * z, h * z); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = lit;
+      ctx.fillRect(toSX(cx - w / 2 + 5), toSY(fy + by + h - 5), (w - 10) * z, (h - 10) * z);
+      ctx.strokeStyle = OUT; ctx.lineWidth = 2 * z;
+      ctx.beginPath();
+      ctx.moveTo(toSX(cx), toSY(fy + by + h - 5)); ctx.lineTo(toSX(cx), toSY(fy + by + 5));
+      ctx.moveTo(toSX(cx - w / 2 + 5), toSY(fy + by + h / 2)); ctx.lineTo(toSX(cx + w / 2 - 5), toSY(fy + by + h / 2));
+      ctx.stroke();
     };
-    drawWindow(fx - 170, fy + 150, 48, 56);
-    drawWindow(fx + 170, fy + 150, 48, 56);
-    // Door with frame + cross — door is centered at endX (the finish line)
-    const DOOR_W = BARN_DOOR_W, DOOR_H = BARN_DOOR_H;
-    ctx.fillStyle = '#1f1330';
-    ctx.fillRect(toSX(fx - DOOR_W / 2 - 4), toSY(fy + DOOR_H + 4), (DOOR_W + 8) * z, (DOOR_H + 4) * z);
-    ctx.fillStyle = lightColor;
-    ctx.fillRect(toSX(fx - DOOR_W / 2), toSY(fy + DOOR_H), DOOR_W * z, DOOR_H * z);
-    ctx.fillStyle = '#1f1330';
-    ctx.fillRect(toSX(fx - 2),               toSY(fy + DOOR_H),        4 * z, DOOR_H * z);
-    ctx.fillRect(toSX(fx - DOOR_W / 2), toSY(fy + DOOR_H * 0.55), DOOR_W * z, 4 * z);
-
-    // --- Silo (tan cylinder + dark dome) ---
-    const SILO_X = fx + BODY_W / 2 + 90, SILO_W = 110, SILO_H = 440;
-    ctx.fillStyle = '#d6c8a3';
-    ctx.fillRect(toSX(SILO_X - SILO_W / 2), toSY(fy + SILO_H), SILO_W * z, SILO_H * z);
-    // Bands
-    ctx.fillStyle = '#9c8e6a';
-    for (let by = 60; by < SILO_H - 16; by += 80) {
-      ctx.fillRect(toSX(SILO_X - SILO_W / 2), toSY(fy + by + 3), SILO_W * z, 3 * z);
-    }
-    // Dome + finial
-    ctx.fillStyle = '#1f1330';
+    win(cxBody, BODY_H + ROOF_H * 0.40, 60, 56);
+    // Side windows flanking the door.
+    win(bodyLeft + BODY_W * 0.78, 120, 70, 70);
+    // Big barn door with white X-braces, centered on endX.
+    const DW = 120, DH = 188;
+    ctx.fillStyle = '#b23a2f'; ctx.strokeStyle = OUT; ctx.lineWidth = 4 * z;
+    ctx.beginPath(); ctx.rect(toSX(fx - DW / 2), toSY(fy + DH), DW * z, DH * z); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#f7f2e6'; ctx.lineWidth = 5 * z;
     ctx.beginPath();
-    ctx.arc(toSX(SILO_X), toSY(fy + SILO_H), (SILO_W / 2) * z, Math.PI, 2 * Math.PI);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillRect(toSX(SILO_X - 3), toSY(fy + SILO_H + 30), 6 * z, 22 * z);
+    ctx.moveTo(toSX(fx - DW / 2), toSY(fy + DH)); ctx.lineTo(toSX(fx + DW / 2), toSY(fy));
+    ctx.moveTo(toSX(fx + DW / 2), toSY(fy + DH)); ctx.lineTo(toSX(fx - DW / 2), toSY(fy));
+    ctx.moveTo(toSX(fx), toSY(fy + DH)); ctx.lineTo(toSX(fx), toSY(fy));
+    ctx.stroke();
+    // Won: warm glow from the doorway.
+    if (won) {
+      ctx.save(); ctx.globalAlpha = 0.55;
+      const g = ctx.createRadialGradient(toSX(fx), toSY(fy + DH / 2), 4, toSX(fx), toSY(fy + DH / 2), 220 * z);
+      g.addColorStop(0, '#ffe07a'); g.addColorStop(1, 'rgba(255,224,122,0)');
+      ctx.fillStyle = g; ctx.fillRect(toSX(fx - 220), toSY(fy + 320), 440 * z, 320 * z);
+      ctx.restore();
+    }
 
     // --- Cattle: silhouettes facing back toward the player ---
     const drawCow = (cx: number): void => {
@@ -606,7 +670,7 @@ function draw(): void {
     // pinned to the right edge so the player can see where they're heading.
     // Threshold is the leftmost on-screen edge of the structure — once any
     // part of the barn would be visible, the indicator disappears.
-    const barnLeftSX = toSX(fx - BODY_W / 2 - ROOF_OH);
+    const barnLeftSX = toSX(barnLeftWX);
     const distToHome = LEVELS[currentLevel].endX - ball.x;
     if (barnLeftSX > W + 20 && !won) {
       const IX = W - 38, IY = H * 0.30;
@@ -647,55 +711,92 @@ function draw(): void {
   //     All move together at LEVEL.wolfSpeed.
   {
     const gap = ball.x - wolfLeadX;
-    const drawWolf = (cx: number): void => {
-      const cy = terrainY(cx);
-      // Dims in world units — ~40% bigger than v1, with a snout + drooping tail.
-      const BW = 56;   // body length
-      const BH = 16;   // body height
-      const LH = 18;   // leg length
-      const LW = 4;    // leg width
-      const NW = 16;   // neck/head block width
-      const NH = 18;   // neck/head block height (rises above body)
-      const SW = 16;   // snout length forward of head
-      const SH = 8;    // snout height
-      // Trot cycle: legs alternate every 110ms.
-      const phase = Math.floor(performance.now() / 110) % 2;
-      const liftA = phase === 0 ? 0 : 4;
-      const liftB = phase === 0 ? 4 : 0;
-
-      ctx.fillStyle = WOLF_COLOR;
-      // Body
-      ctx.fillRect(toSX(cx - BW / 2), toSY(cy + LH + BH), BW * zoom, BH * zoom);
-      // Drooping tail — two stepped rects sloping back-and-down from rear-top.
-      ctx.fillRect(toSX(cx - BW / 2 - 8),  toSY(cy + LH + BH - 2), 8 * zoom, 6 * zoom);
-      ctx.fillRect(toSX(cx - BW / 2 - 16), toSY(cy + LH + BH - 8), 8 * zoom, 6 * zoom);
-      ctx.fillRect(toSX(cx - BW / 2 - 22), toSY(cy + LH + BH - 13), 6 * zoom, 5 * zoom);
-      // 4 legs — alternating lift heights for the trot animation
-      ctx.fillRect(toSX(cx - BW / 2 + 4),    toSY(cy + LH - liftA), LW * zoom, (LH - liftA) * zoom);
-      ctx.fillRect(toSX(cx - BW / 2 + 16),   toSY(cy + LH - liftB), LW * zoom, (LH - liftB) * zoom);
-      ctx.fillRect(toSX(cx + BW / 2 - 20),   toSY(cy + LH - liftA), LW * zoom, (LH - liftA) * zoom);
-      ctx.fillRect(toSX(cx + BW / 2 - 8),    toSY(cy + LH - liftB), LW * zoom, (LH - liftB) * zoom);
-      // Neck/head — taller block rising above body, at the front (right)
-      ctx.fillRect(toSX(cx + BW / 2 - 4), toSY(cy + LH + BH + NH - 2), NW * zoom, NH * zoom);
-      // Snout — extends forward from lower half of head
-      ctx.fillRect(toSX(cx + BW / 2 + NW - 4), toSY(cy + LH + BH + 6), SW * zoom, SH * zoom);
-      // Pointy ears
-      const earBaseY = cy + LH + BH + NH - 2;
-      ctx.beginPath();
-      ctx.moveTo(toSX(cx + BW / 2 - 2),  toSY(earBaseY));
-      ctx.lineTo(toSX(cx + BW / 2 + 3),  toSY(earBaseY));
-      ctx.lineTo(toSX(cx + BW / 2 + 0.5), toSY(earBaseY + 7));
-      ctx.closePath(); ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(toSX(cx + BW / 2 + 6),  toSY(earBaseY));
-      ctx.lineTo(toSX(cx + BW / 2 + 11), toSY(earBaseY));
-      ctx.lineTo(toSX(cx + BW / 2 + 8.5), toSY(earBaseY + 7));
-      ctx.closePath(); ctx.fill();
-      // Red eye on the snout-side of the head
-      ctx.fillStyle = '#ff2a2a';
-      ctx.fillRect(toSX(cx + BW / 2 + NW - 6), toSY(cy + LH + BH + 16), 3 * zoom, 3 * zoom);
+    // Anger ramps up as the pack closes the gap — the cartoon wolf's greys are
+    // lerped toward an angry red and the eye glows brighter.
+    const anger = Math.max(0, Math.min(1, 1 - gap / 1400));
+    const hx = (h: string): number[] => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+    const mix = (a: string, b: string, t: number): string => {
+      const A = hx(a), B = hx(b);
+      return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`;
     };
-    for (const off of WOLF_PACK_OFFSETS) drawWolf(wolfLeadX + off);
+    const COAT = mix('#8a909b', '#b23a2f', anger * 0.55);   // main fur
+    const BELLY = mix('#b7bcc4', '#c8635a', anger * 0.5);    // lighter underside
+    const DARK = mix('#5f6670', '#7a241c', anger * 0.55);   // shadow/ears
+    const OUTW = '#33373f';
+    const t = performance.now() / 1000;
+
+    // One wolf, drawn in local units (origin at the paws, +x = forward/right,
+    // +y measured up). A bounding body + swinging legs sell the run.
+    const drawWolf = (cx: number, scale: number, i: number): void => {
+      const cy = terrainY(cx);
+      const p = t * 9 + i * 1.4;                 // stride phase
+      ctx.save();
+      ctx.translate(toSX(cx), toSY(cy));
+      ctx.scale(zoom * scale, zoom * scale);
+      const bob = 3 * Math.sin(2 * p) - 2;       // gallop bound (lifts off slightly)
+      ctx.translate(0, -bob);
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+
+      // Legs: thick rounded segments hip→paw; paw swings + lifts on the forward
+      // half of its cycle. Back legs drawn first so the body overlaps them.
+      const legAt = (hipX: number, ph: number): void => {
+        const reach = 16, swing = Math.sin(p + ph);
+        const px = hipX + reach * swing;
+        const py = Math.max(0, 11 * Math.cos(p + ph));   // lift while swinging forward
+        ctx.strokeStyle = OUTW; ctx.lineWidth = 9;
+        ctx.beginPath(); ctx.moveTo(hipX, -32); ctx.lineTo(px, -py); ctx.stroke();
+        ctx.strokeStyle = DARK; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(hipX, -32); ctx.lineTo(px, -py); ctx.stroke();
+      };
+      legAt(-30, Math.PI * 0.6); legAt(-36, Math.PI * 1.6);   // back pair
+      legAt(30, 0);              legAt(24, Math.PI);          // front pair
+
+      ctx.strokeStyle = OUTW; ctx.lineWidth = 3.5;
+      // Bushy tail sweeping back and up.
+      ctx.fillStyle = COAT;
+      ctx.beginPath();
+      ctx.moveTo(-40, -48);
+      ctx.quadraticCurveTo(-66, -54, -70, -34);
+      ctx.quadraticCurveTo(-58, -42, -42, -40);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      // Body — rounded ellipse.
+      ctx.fillStyle = COAT;
+      ctx.beginPath(); ctx.ellipse(-4, -46, 42, 17, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      // Belly highlight.
+      ctx.fillStyle = BELLY;
+      ctx.beginPath(); ctx.ellipse(-2, -40, 34, 9, 0, 0, Math.PI * 2); ctx.fill();
+      // Neck + head.
+      ctx.fillStyle = COAT;
+      ctx.beginPath();
+      ctx.moveTo(26, -56); ctx.lineTo(40, -64); ctx.lineTo(46, -50); ctx.lineTo(30, -42);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(48, -54, 16, 13, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      // Snout.
+      ctx.beginPath();
+      ctx.moveTo(58, -58); ctx.lineTo(72, -50); ctx.lineTo(70, -44); ctx.lineTo(56, -46);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = OUTW;
+      ctx.beginPath(); ctx.arc(71, -49, 2.4, 0, Math.PI * 2); ctx.fill();   // nose
+      // Ears.
+      ctx.fillStyle = DARK;
+      for (const ex of [40, 52]) {
+        ctx.beginPath(); ctx.moveTo(ex, -64); ctx.lineTo(ex + 4, -76); ctx.lineTo(ex + 9, -64);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      }
+      // Eye — glares brighter red as anger climbs.
+      ctx.fillStyle = mix('#3a2f12', '#ff2a2a', 0.3 + anger * 0.7);
+      ctx.beginPath(); ctx.ellipse(50, -56, 3.2, 2.4, 0, 0, Math.PI * 2); ctx.fill();
+      // Fang.
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.moveTo(64, -45); ctx.lineTo(67, -45); ctx.lineTo(65.5, -40); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    };
+    // Back-to-front: lead wolf (closest, biggest) on top.
+    const packScale = [0.82, 0.9, 1.0];
+    [...WOLF_PACK_OFFSETS].reverse().forEach((off, k) => {
+      const i = WOLF_PACK_OFFSETS.length - 1 - k;
+      drawWolf(wolfLeadX + off, packScale[i] ?? 0.82, i);
+    });
 
     // --- Off-screen indicator (mirror of the house indicator, left edge) ---
     const wsx = toSX(wolfLeadX);
@@ -751,6 +852,9 @@ function draw(): void {
   const frame = Math.floor(bikerAnimMs / BIKER_FRAME_MS) % BIKER_FRAMES;
 
   // Biker — hidden on win (entered the barn) or splatter (no more rider).
+  // The sprite is pixel art: switch back to nearest-neighbor so the photographic
+  // smoothing enabled for the backgrounds doesn't blur it under rotation/scale.
+  ctx.imageSmoothingEnabled = false;
   if (!won && splatterPos === null) {
     if (bikerImgReady) {
       const w = BIKER_W * zoom;
